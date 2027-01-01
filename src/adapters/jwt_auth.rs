@@ -468,7 +468,7 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             encode(
                 &hs_header,
                 &claims(),
-                &EncodingKey::from_secret(b"attacker-controlled-secret"),
+                &EncodingKey::from_secret(b"attacker-controlled-secret").unwrap(),
             )
             .unwrap(),
         );

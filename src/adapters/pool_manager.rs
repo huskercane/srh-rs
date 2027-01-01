@@ -186,7 +186,7 @@ impl PoolManager {
 
         let waiter_depth = entry
             .waiters
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiters| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |waiters| {
                 (waiters < entry.max_waiters).then_some(waiters + 1)
             })
             .map(|previous| previous + 1)

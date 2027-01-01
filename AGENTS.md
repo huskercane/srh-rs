@@ -20,7 +20,7 @@ Use `hyper` and `hyper-util` directly for all outbound HTTP work, including the 
 
 ## Build, Test, and Development Commands
 
-The pinned Rust 1.97 toolchain is selected through `rust-toolchain.toml`.
+The pinned Rust 1.101 toolchain is selected through `rust-toolchain.toml`.
 
 - `cargo build` compiles the library and binary.
 - `cargo run` starts the local binary (the server entry point is still being implemented).

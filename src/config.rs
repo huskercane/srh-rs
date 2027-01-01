@@ -607,7 +607,7 @@ fn parse_configured_digest(token: &str) -> Result<[u8; 32], ConfigError> {
         ));
     }
     let mut digest = [0_u8; 32];
-    for (index, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let high = hex_nibble(pair[0]).ok_or_else(invalid_digest_hex)?;
         let low = hex_nibble(pair[1]).ok_or_else(invalid_digest_hex)?;
         digest[index] = (high << 4) | low;

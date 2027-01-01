@@ -51,7 +51,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings   # -D warnings is the gate
 ```
 
-The toolchain is pinned to Rust 1.97 by `rust-toolchain.toml`. Integration tests use
+The toolchain is pinned to Rust 1.101 by `rust-toolchain.toml`. Integration tests use
 `testcontainers` (Redis) and `wiremock` (JWKS/introspection), so a working Docker daemon is
 needed from Phase 2 onward.
 
