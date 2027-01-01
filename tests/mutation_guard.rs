@@ -51,6 +51,7 @@ const MULTI_EXEC: &str = "src/http/multi_exec.rs";
 const EXTRACTORS: &str = "src/http/extractors.rs";
 const MAIN: &str = "src/main.rs";
 const PORTS: &str = "src/ports/mod.rs";
+const PROFILE: &str = "src/domain/token_profile.rs";
 const JWT_AUTH: &str = "src/adapters/jwt_auth.rs";
 const HTTP_JWKS: &str = "src/adapters/http_jwks.rs";
 const OUTBOUND_HTTP: &str = "src/adapters/outbound_http.rs";
@@ -490,44 +491,93 @@ fn mutations(root: &Path) -> Vec<Mutation> {
     ));
     all.push(mutation(
         "jwt-azp-fallback-removed",
-        JWT_AUTH,
-        "            || (!claims.aud.contains(&self.config.audience)\n                && claims.azp.as_deref() != Some(self.config.audience.as_str()))",
-        "            || !claims.aud.contains(&self.config.audience)",
+        PROFILE,
+        "                && azp.as_deref() != Some(&self.audience))",
+        "                && true)",
         Expectation::Killed,
     ));
     all.push(mutation(
         "jwt-token-type-ignored",
-        JWT_AUTH,
-        "        if claims.typ != \"Bearer\"",
+        PROFILE,
+        "        if claims.get(\"typ\").and_then(Value::as_str) != Some(\"Bearer\")",
         "        if false",
         Expectation::Killed,
     ));
     all.push(mutation(
         "jwt-no-role-becomes-write",
-        JWT_AUTH,
-        "            return Err(AuthError::Forbidden(\"NOPERM no redis role\".to_owned()));",
+        PROFILE,
+        "        return Err(AuthError::Forbidden(\"NOPERM no redis role\".to_owned()));",
         "            (false, false)",
         Expectation::Killed,
     ));
     all.push(mutation(
         "jwt-admin-role-ignored",
-        JWT_AUTH,
-        "        let (read_only, is_admin) = if role(\"admin\") {",
-        "        let (read_only, is_admin) = if false {",
+        PROFILE,
+        "    let (read_only, is_admin) = if role(\"admin\") {",
+        "    let (read_only, is_admin) = if false {",
         Expectation::Killed,
     ));
     all.push(mutation(
         "jwt-default-pool-changed",
-        JWT_AUTH,
-        "        let pool = claims.srh_pool.unwrap_or_else(|| \"default\".to_owned());",
-        "        let pool = claims.srh_pool.unwrap_or_else(|| \"missing\".to_owned());",
+        PROFILE,
+        "    let pool = grant.pool.unwrap_or_else(|| \"default\".to_owned());",
+        "    let pool = grant.pool.unwrap_or_else(|| \"missing\".to_owned());",
         Expectation::Killed,
     ));
     all.push(mutation(
         "jwt-pool-script-policy-dropped",
+        PROFILE,
+        "        allowed_script_sha256: allowed_script_sha256.clone(),",
+        "        allowed_script_sha256: HashSet::new(),",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "okta-audience-unchecked",
+        PROFILE,
+        "if !audience(claims.get(\"aud\"), &self.audience)?",
+        "if false",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "okta-client-unchecked",
+        PROFILE,
+        "|| claims.get(\"cid\").and_then(Value::as_str) != Some(&self.client_id)",
+        "|| false",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "okta-nonce-accepted",
+        PROFILE,
+        "|| claims.contains_key(\"nonce\")",
+        "|| false",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "okta-scope-optional",
+        PROFILE,
+        ".is_some_and(|v| matches!(v,Value::Array(a) if a.iter().all(Value::is_string)))",
+        ".is_none_or(|v| matches!(v,Value::Array(a) if a.iter().all(Value::is_string)))",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "okta-id-token-replay-config",
+        CONFIG,
+        "if jwt.audience.trim() == client_id.trim() {",
+        "if false {",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "jwt-oversized-header",
         JWT_AUTH,
-        "            allowed_script_sha256: allowed_script_sha256.clone(),",
-        "            allowed_script_sha256: HashSet::new(),",
+        "if header_len > MAX_JWT_HEADER_SEGMENT_BYTES",
+        "if false",
+        Expectation::Killed,
+    ));
+    all.push(mutation(
+        "jwt-oversized-token",
+        JWT_AUTH,
+        "|| bearer.len() > MAX_JWT_BYTES",
+        "|| false",
         Expectation::Killed,
     ));
     all.push(mutation(
@@ -742,6 +792,15 @@ fn mutations(root: &Path) -> Vec<Mutation> {
         OBSERVABILITY,
         "        \"debt_forgiven_by_eviction\",",
         "        \"debt_forgiven_by_eviction_broken\",",
+        Expectation::Killed,
+    ));
+    // The architecture check itself: `domain/` reaching into the configuration layer compiles
+    // and passes every behavioral test, so only `tests/dependency_rule.rs` can catch it.
+    all.push(mutation(
+        "domain-imports-config-layer",
+        ACL,
+        "use crate::domain::identity::Identity;",
+        "use crate::config::PoolConfig;\nuse crate::domain::identity::Identity;",
         Expectation::Killed,
     ));
     all.push(mutation(

@@ -1,7 +1,9 @@
+use crate::domain::token_profile::{Keycloak, Okta, TokenProfile};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -88,8 +90,38 @@ pub struct JwtConfig {
     pub audience: String,
     pub jwks_refresh_secs: u64,
     pub role_prefix: String,
-    pub client_id: String,
+    pub flavor: JwtFlavor,
     pub introspection: IntrospectionConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JwtFlavor {
+    Keycloak {
+        client_id: String,
+    },
+    Okta {
+        client_id: String,
+        roles_claim: String,
+    },
+}
+
+impl JwtConfig {
+    pub(crate) fn profile(&self) -> Arc<dyn TokenProfile> {
+        match &self.flavor {
+            JwtFlavor::Keycloak { client_id } => Arc::new(Keycloak {
+                audience: self.audience.clone(),
+                client_id: client_id.clone(),
+            }),
+            JwtFlavor::Okta {
+                client_id,
+                roles_claim,
+            } => Arc::new(Okta {
+                audience: self.audience.clone(),
+                client_id: client_id.clone(),
+                roles_claim: roles_claim.clone(),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -321,7 +353,7 @@ impl Config {
         Ok(Self {
             server: raw.server.into(),
             auth: AuthConfig {
-                jwt: raw.auth.jwt.map(Into::into),
+                jwt: raw.auth.jwt.map(JwtConfig::try_from).transpose()?,
                 static_tokens,
             },
             pools,
@@ -397,13 +429,66 @@ impl Config {
                     "auth.jwt.issuer must use http or https".to_owned(),
                 ));
             }
-            if jwt.audience.is_empty() || jwt.client_id.is_empty() {
+            let client_id = match &jwt.flavor {
+                JwtFlavor::Keycloak { client_id } => client_id,
+                JwtFlavor::Okta {
+                    client_id,
+                    roles_claim,
+                } => {
+                    if jwt.audience.trim().is_empty() || client_id.trim().is_empty() {
+                        return Err(ConfigError::Validation(
+                            "Okta audience and client_id must not be blank".into(),
+                        ));
+                    }
+                    if jwt.audience.trim() == client_id.trim() {
+                        return Err(ConfigError::Validation(
+                            "Okta audience must differ from client_id to prevent ID-token replay"
+                                .into(),
+                        ));
+                    }
+                    if !issuer.path().strip_prefix("/oauth2/").is_some_and(|id| {
+                        !id.trim_end_matches('/').is_empty()
+                            && !id.trim_end_matches('/').contains('/')
+                    }) {
+                        return Err(ConfigError::Validation(
+                            "Okta issuer must use a custom authorization server (/oauth2/<id>)"
+                                .into(),
+                        ));
+                    }
+                    if roles_claim.is_empty()
+                        || !roles_claim
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        || matches!(
+                            roles_claim.as_str(),
+                            "aud"
+                                | "cid"
+                                | "scp"
+                                | "sub"
+                                | "srh_pool"
+                                | "srh_key_prefix"
+                                | "srh_blocked_commands"
+                        )
+                    {
+                        return Err(ConfigError::Validation(
+                            "Okta roles_claim must be a dedicated flat claim name".into(),
+                        ));
+                    }
+                    client_id
+                }
+            };
+            if jwt.audience.is_empty() || client_id.is_empty() {
                 return Err(ConfigError::Validation(
                     "auth.jwt.audience and auth.jwt.client_id must not be empty".to_owned(),
                 ));
             }
             validate_nonzero("auth.jwt.jwks_refresh_secs", jwt.jwks_refresh_secs)?;
             if jwt.introspection.enabled {
+                if !jwt.profile().supports_introspection() {
+                    return Err(ConfigError::Validation(
+                        "JWT profile does not support introspection".into(),
+                    ));
+                }
                 let endpoint = url::Url::parse(&jwt.introspection.url).map_err(|error| {
                     ConfigError::Validation(format!(
                         "auth.jwt.introspection.url is not a valid URL: {error}"
@@ -783,12 +868,31 @@ struct RawAuthConfig {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawJwtConfig {
+    flavor: RawFlavor,
+    #[serde(deserialize_with = "present_string")]
+    roles_claim: Option<String>,
     issuer: String,
     audience: String,
     jwks_refresh_secs: u64,
     role_prefix: String,
-    client_id: String,
+    #[serde(deserialize_with = "present_string")]
+    client_id: Option<String>,
     introspection: RawIntrospectionConfig,
+}
+
+// Only omitted fields can take provider defaults. Explicit null is invalid.
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawFlavor {
+    #[default]
+    Keycloak,
+    Okta,
 }
 
 impl Default for RawJwtConfig {
@@ -798,22 +902,45 @@ impl Default for RawJwtConfig {
             audience: String::new(),
             jwks_refresh_secs: 600,
             role_prefix: "redis:".to_owned(),
-            client_id: "srh".to_owned(),
+            client_id: None,
+            flavor: RawFlavor::Keycloak,
+            roles_claim: None,
             introspection: RawIntrospectionConfig::default(),
         }
     }
 }
 
-impl From<RawJwtConfig> for JwtConfig {
-    fn from(raw: RawJwtConfig) -> Self {
-        Self {
+impl TryFrom<RawJwtConfig> for JwtConfig {
+    type Error = ConfigError;
+    fn try_from(raw: RawJwtConfig) -> Result<Self, ConfigError> {
+        let flavor = match raw.flavor {
+            RawFlavor::Keycloak => {
+                if raw.roles_claim.is_some() {
+                    return Err(ConfigError::Validation(
+                        "roles_claim is only available for Okta".into(),
+                    ));
+                }
+                JwtFlavor::Keycloak {
+                    client_id: raw.client_id.unwrap_or_else(|| "srh".into()),
+                }
+            }
+            RawFlavor::Okta => JwtFlavor::Okta {
+                client_id: raw
+                    .client_id
+                    .ok_or_else(|| ConfigError::Validation("Okta requires client_id".into()))?,
+                roles_claim: raw
+                    .roles_claim
+                    .ok_or_else(|| ConfigError::Validation("Okta requires roles_claim".into()))?,
+            },
+        };
+        Ok(Self {
             issuer: raw.issuer,
             audience: raw.audience,
             jwks_refresh_secs: raw.jwks_refresh_secs,
             role_prefix: raw.role_prefix,
-            client_id: raw.client_id,
+            flavor,
             introspection: raw.introspection.into(),
-        }
+        })
     }
 }
 
@@ -1002,6 +1129,60 @@ mod tests {
         let token = &config.auth.static_tokens[&digest_token("token")];
         assert!(token.allowed_script_sha256.contains("1234"));
         assert!(token.allowed_script_sha256.contains("abcdef"));
+    }
+
+    #[test]
+    fn untagged_jwt_preserves_keycloak_defaults() {
+        let config =
+            Config::from_json(include_str!("../srh-config/keycloak.example.json")).unwrap();
+        let jwt = config.auth.jwt.unwrap();
+        assert_eq!(
+            jwt.flavor,
+            JwtFlavor::Keycloak {
+                client_id: "srh".into()
+            }
+        );
+        assert_eq!(jwt.issuer, "https://issuer.test/realms/test");
+        assert_eq!(jwt.audience, "srh");
+        assert_eq!(jwt.role_prefix, "redis:");
+        assert_eq!(jwt.jwks_refresh_secs, 600);
+        assert!(!jwt.introspection.enabled);
+        assert!(Config::from_json(r#"{"auth":{"jwt":{"issuer":"https://issuer.test","audience":"srh","client_id":null}}}"#).is_err());
+        let defaults = Config::from_json(
+            r#"{"auth":{"jwt":{"issuer":"https://issuer.test","audience":"srh"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(defaults.auth.jwt.unwrap().flavor, jwt.flavor);
+    }
+
+    #[test]
+    fn okta_requires_distinct_audience_custom_server_and_flat_role_name() {
+        use serde_json::json;
+        let valid = json!({"flavor":"okta","issuer":"https://issuer.test/oauth2/default","audience":"api","client_id":"app","roles_claim":"groups"});
+        let parse = |jwt| Config::from_json(&json!({"auth":{"jwt":jwt}}).to_string());
+        parse(valid.clone()).unwrap();
+        for (field, value) in [
+            ("audience", "app"),
+            ("issuer", "https://issuer.test"),
+            ("issuer", "https://issuer.test/oauth2/"),
+            ("flavor", "custom"),
+            ("flavor", "keycloak"),
+            ("roles_claim", "groups.roles"),
+            ("roles_claim", "groups[0]"),
+            ("roles_claim", "scp"),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = json!(value);
+            let error = parse(bad).unwrap_err().to_string();
+            if field == "audience" {
+                assert!(error.contains("ID-token replay"));
+            }
+        }
+        for field in ["client_id", "roles_claim"] {
+            let mut bad = valid.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(parse(bad).is_err());
+        }
     }
 
     #[test]

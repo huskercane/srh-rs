@@ -1,0 +1,14 @@
+{
+  "auth": {
+    "jwt": {
+      "issuer": "https://issuer.test/realms/test",
+      "audience": "srh",
+      "client_id": "srh"
+    }
+  },
+  "pools": {
+    "default": {
+      "connection_string": "redis://localhost:6379"
+    }
+  }
+}

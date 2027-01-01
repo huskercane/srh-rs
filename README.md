@@ -173,8 +173,8 @@ Only three. Any other path returns 404 `{"error":"Not found"}`; any non-POST met
 
 ### Authentication
 
-`Authorization: Bearer <token>`, where the token is either a static token or a Keycloak
-access token. Missing or invalid credentials return 401 `{"error":"Unauthorized"}`.
+`Authorization: Bearer <token>`, where the token is a static token or a JWT access token from the
+configured issuer. Missing or invalid credentials return 401 `{"error":"Unauthorized"}`.
 
 Tokens in query parameters and path-based commands are deliberately not supported.
 
@@ -536,6 +536,14 @@ privilege.
 Passing the scripting rule is a gate, not a grant: `EVAL` must also appear in
 `allowed_commands` when that is set, and it is never available to a read-only identity.
 
+### JWT profiles
+
+Configure one issuer per deployment. Omitting `auth.jwt.flavor` selects Keycloak,
+as in the [legacy configuration example](srh-config/keycloak.example.json).
+The encoded header is limited to 4 KiB and the complete encoded JWT to 32 KiB.
+Recognizable oversized JWTs are rejected before key lookup. Dotted non-JWT
+credentials can still reach static authentication.
+
 ### Keycloak
 
 Roles come from `resource_access[client_id].roles`, filtered by `role_prefix` (default
@@ -577,6 +585,38 @@ causes every otherwise-valid token to fail with 401.
 > rather than a code change. If a realm or client scope overrides the token type, every
 > request becomes a hard 401 deployment-wide. Verify against your realm's actual tokens
 > during rollout.
+
+### Okta custom authorization server
+
+This profile has synthetic test coverage. Verification against a real tenant is pending.
+Use a custom authorization server with an issuer ending in `/oauth2/<id>`.
+Set `auth.jwt` to an object like this one.
+
+```json
+{
+  "flavor": "okta",
+  "issuer": "https://example.okta.com/oauth2/default",
+  "audience": "api://srh",
+  "client_id": "example-oidc-client",
+  "roles_claim": "srh_roles",
+  "role_prefix": "redis:"
+}
+```
+
+The API audience must differ from the requesting application's client ID to prevent
+ID-token replay. The access token must include the API in `aud`, match `cid` to
+`client_id`, contain a string array in `scp` and omit `nonce`. Only Keycloak accepts
+an `azp` fallback. An Okta org authorization server is unsupported.
+
+Use a dedicated, administrator-controlled top-level roles claim containing a JSON
+array of strings such as `["redis:read"]`. A nested name fails startup validation.
+A malformed value fails authentication. The same role precedence and narrowing
+rules apply as for Keycloak. Keep role and pool selection independent of user-editable
+profile attributes. Choosing `groups` delegates Redis access to directory group
+administrators. A routine membership change can then grant Redis privileges.
+Script allowlists come exclusively from server configuration.
+
+### Shared JWT verification
 
 The verification algorithm is taken from the JWKS entry, never from the token header, which
 closes algorithm-confusion attacks including `none` and HS256-signed-with-a-public-key. JWKS
