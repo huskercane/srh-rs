@@ -586,9 +586,11 @@ causes every otherwise-valid token to fail with 401.
 > request becomes a hard 401 deployment-wide. Verify against your realm's actual tokens
 > during rollout.
 
-### Okta custom authorization server
+### Okta custom authorization server (experimental)
 
-This profile has synthetic test coverage. Verification against a real tenant is pending.
+This opt-in profile has synthetic test coverage. [Issue #7](https://github.com/huskercane/srh-rs/issues/7)
+tracks [verification against a real tenant](profiling/jwt.md#okta-tenant-verification-still-needed).
+Keep production deployments on a verified profile until that check is complete.
 Use a custom authorization server with an issuer ending in `/oauth2/<id>`.
 Set `auth.jwt` to an object like this one.
 
