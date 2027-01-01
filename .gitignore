@@ -1,6 +1,7 @@
 /target/
 /srh-config/*
 !/srh-config/tokens.example.json
+!/srh-config/keycloak.example.json
 .env*
 !.env.example
 

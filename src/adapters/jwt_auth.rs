@@ -2,10 +2,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::domain::token_profile::{TokenProfile, VerifiedJoseHeader, identity};
 use async_trait::async_trait;
 use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{JwtConfig, PoolConfig};
@@ -13,50 +13,9 @@ use crate::domain::identity::{AuthError, Identity, JwtAlgorithm};
 use crate::ports::{Authenticator, Clock, Introspector, JwksSource};
 
 const MAX_INTROSPECTION_ENTRIES: usize = 100_000;
+const MAX_JWT_HEADER_SEGMENT_BYTES: usize = 4 * 1024;
+const MAX_JWT_BYTES: usize = 32 * 1024;
 const CLOCK_SKEW_SECS: u64 = 30;
-
-#[derive(Debug, Deserialize)]
-struct Claims {
-    sub: String,
-    #[serde(default)]
-    aud: Audience,
-    #[serde(default)]
-    azp: Option<String>,
-    typ: String,
-    #[serde(default)]
-    resource_access: HashMap<String, ClientAccess>,
-    #[serde(default)]
-    srh_pool: Option<String>,
-    #[serde(default)]
-    srh_blocked_commands: Vec<String>,
-    #[serde(default)]
-    srh_key_prefix: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(untagged)]
-enum Audience {
-    One(String),
-    Many(Vec<String>),
-    #[default]
-    Missing,
-}
-
-impl Audience {
-    fn contains(&self, expected: &str) -> bool {
-        match self {
-            Self::One(value) => value == expected,
-            Self::Many(values) => values.iter().any(|value| value == expected),
-            Self::Missing => false,
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ClientAccess {
-    #[serde(default)]
-    roles: Vec<String>,
-}
 
 struct CacheEntry {
     active: bool,
@@ -166,9 +125,10 @@ impl IntrospectionCache {
     }
 }
 
-/// Validates Keycloak access tokens using trusted keys supplied through a port.
+/// Validates OIDC access tokens using trusted keys supplied through a port.
 pub struct JwtAuth {
     config: JwtConfig,
+    profile: Arc<dyn TokenProfile>,
     pools: HashMap<String, HashSet<String>>,
     jwks: Arc<dyn JwksSource>,
     introspector: Option<Arc<dyn Introspector>>,
@@ -190,6 +150,7 @@ impl JwtAuth {
             .collect();
         let cache_secs = config.introspection.cache_secs;
         Self {
+            profile: config.profile(),
             config,
             pools: scripts,
             jwks,
@@ -218,20 +179,18 @@ impl JwtAuth {
         let mut validation = Validation::new(algorithm);
         validation.leeway = CLOCK_SKEW_SECS;
         validation.validate_nbf = true;
-        // Keycloak commonly expresses the authorized party through `azp` instead of `aud`,
-        // so audience is checked below after all cryptographic validation succeeds.
+        // The selected profile is the sole audience authority.
         validation.validate_aud = false;
         validation.set_issuer(&[&self.config.issuer]);
         validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-        let claims = decode::<Claims>(bearer, &decoding_key, &validation)
-            .map_err(|_| AuthError::Rejected)?
-            .claims;
-        if claims.typ != "Bearer"
-            || (!claims.aud.contains(&self.config.audience)
-                && claims.azp.as_deref() != Some(self.config.audience.as_str()))
-        {
-            return Err(AuthError::Rejected);
-        }
+        let verified = decode::<serde_json::Value>(bearer, &decoding_key, &validation)
+            .map_err(|_| AuthError::Rejected)?;
+        let grant = self.profile.authorize(
+            &VerifiedJoseHeader {
+                typ: verified.header.typ.as_deref(),
+            },
+            verified.claims,
+        )?;
 
         if let Some(introspector) = &self.introspector {
             let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
@@ -250,48 +209,7 @@ impl JwtAuth {
             }
         }
 
-        self.identity(claims)
-    }
-
-    fn identity(&self, claims: Claims) -> Result<Identity, AuthError> {
-        let roles = claims
-            .resource_access
-            .get(&self.config.client_id)
-            .map(|access| access.roles.as_slice())
-            .unwrap_or_default();
-        let role = |name: &str| {
-            let expected = format!("{}{name}", self.config.role_prefix);
-            roles.iter().any(|candidate| candidate == &expected)
-        };
-        let (read_only, is_admin) = if role("admin") {
-            (false, true)
-        } else if role("write") {
-            (false, false)
-        } else if role("read") {
-            (true, false)
-        } else {
-            return Err(AuthError::Forbidden("NOPERM no redis role".to_owned()));
-        };
-        let pool = claims.srh_pool.unwrap_or_else(|| "default".to_owned());
-        let Some(allowed_script_sha256) = self.pools.get(&pool) else {
-            return Err(AuthError::Forbidden("NOPERM invalid redis pool".to_owned()));
-        };
-        Ok(Identity {
-            subject: claims.sub.clone(),
-            bucket_key: claims.sub,
-            pool,
-            read_only,
-            is_admin,
-            legacy: false,
-            allowed_commands: None,
-            blocked_commands: claims
-                .srh_blocked_commands
-                .into_iter()
-                .map(|command| command.to_ascii_uppercase())
-                .collect(),
-            allowed_script_sha256: allowed_script_sha256.clone(),
-            key_prefix: claims.srh_key_prefix,
-        })
+        identity(grant, &self.config.role_prefix, &self.pools)
     }
 }
 
@@ -301,7 +219,11 @@ impl Authenticator for JwtAuth {
         if bearer.bytes().filter(|byte| *byte == b'.').count() != 2 {
             return Ok(None);
         }
-        if decode_header(bearer).is_err() {
+        let header_len = bearer.find('.').unwrap_or_default();
+        if header_len > MAX_JWT_HEADER_SEGMENT_BYTES
+            || bearer.len() > MAX_JWT_BYTES
+            || decode_header(bearer).is_err()
+        {
             return if has_json_header(bearer) {
                 Err(AuthError::Rejected)
             } else {
@@ -315,15 +237,24 @@ impl Authenticator for JwtAuth {
 }
 
 fn has_json_header(bearer: &str) -> bool {
-    bearer
-        .split_once('.')
-        .and_then(|(header, _)| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(header)
-                .ok()
-        })
-        .and_then(|header| serde_json::from_slice::<serde_json::Value>(&header).ok())
-        .is_some_and(|header| header.is_object())
+    let Some((encoded, _)) = bearer.split_once('.') else {
+        return false;
+    };
+    // Decode only complete base64 quanta. A truncated object prefix commits an
+    // oversized credential to JWT rejection even if its closing brace is unseen.
+    let oversized = encoded.len() > MAX_JWT_HEADER_SEGMENT_BYTES;
+    let prefix = &encoded.as_bytes()[..encoded.len().min(MAX_JWT_HEADER_SEGMENT_BYTES)];
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(prefix) else {
+        return false;
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) => value.is_object(),
+        Err(error) => {
+            oversized
+                && error.is_eof()
+                && bytes.trim_ascii_start().first().is_none_or(|b| *b == b'{')
+        }
+    }
 }
 
 fn algorithm(value: JwtAlgorithm) -> Algorithm {
@@ -338,6 +269,7 @@ fn algorithm(value: JwtAlgorithm) -> Algorithm {
 
 #[cfg(test)]
 mod tests {
+    mod benchmark;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -429,7 +361,10 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
     }
 
     fn auth(key_algorithm: JwtAlgorithm) -> JwtAuth {
-        let config = config();
+        configured_auth(config(), key_algorithm)
+    }
+
+    fn configured_auth(config: Config, key_algorithm: JwtAlgorithm) -> JwtAuth {
         let jwt = config.auth.jwt.clone().unwrap();
         let jwks = FakeJwks::new(HashMap::from([("test-key".to_owned(), key(key_algorithm))]));
         JwtAuth::new(
@@ -439,6 +374,82 @@ GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal
             None,
             Arc::new(SystemClock),
         )
+    }
+
+    fn okta_config() -> Config {
+        Config::from_json(r#"{"auth":{"jwt":{"flavor":"okta","issuer":"https://issuer.test/oauth2/default","client_id":"app","audience":"api","roles_claim":"srh_roles"}},"pools":{"default":{"connection_string":"redis://localhost:6379"}}}"#).unwrap()
+    }
+
+    fn okta_claims() -> Value {
+        json!({"iss":"https://issuer.test/oauth2/default","sub":"okta-user","exp":jsonwebtoken::get_current_timestamp()+300,"aud":"api","cid":"app","scp":["openid"],"srh_roles":["redis:write"],"srh_blocked_commands":["del"]})
+    }
+
+    #[tokio::test]
+    async fn okta_signed_access_token_requires_client_scopes_and_api_audience() {
+        let verifier = configured_auth(okta_config(), JwtAlgorithm::Rs256);
+        let valid = okta_claims();
+        let result = verifier
+            .authenticate(&token(&valid, Algorithm::RS256))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.subject, "okta-user");
+        assert!(result.blocked_commands.contains("DEL"));
+        assert!(!result.read_only && !result.is_admin);
+        for (field, value) in [
+            ("cid", json!("other")),
+            ("nonce", json!(null)),
+            ("srh_roles", json!("redis:admin")),
+            ("srh_roles", json!(["redis:admin", 1])),
+            ("scp", json!("openid")),
+            ("aud", json!("app")),
+        ] {
+            let mut bad = valid.clone();
+            bad["azp"] = json!("api");
+            bad[field] = value;
+            assert_eq!(
+                verifier.authenticate(&token(&bad, Algorithm::RS256)).await,
+                Err(AuthError::Rejected),
+                "{field}"
+            );
+        }
+        for field in ["cid", "aud", "scp"] {
+            let mut bad = valid.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                verifier.authenticate(&token(&bad, Algorithm::RS256)).await,
+                Err(AuthError::Rejected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_jwts_reject_before_lookup_and_static_credentials_abstain() {
+        let mut verifier = auth(JwtAlgorithm::Rs256);
+        let source = Arc::new(FakeJwks::default());
+        verifier.jwks = source.clone();
+        let header = |n| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+                r#"{{"alg":"RS256","kid":"test-key","pad":"{}"}}"#,
+                "x".repeat(n)
+            ))
+        };
+        for bearer in [
+            format!("{}.e30.sig", header(3100)),
+            format!("{}.{}.sig", header(1), "x".repeat(32768)),
+        ] {
+            assert_eq!(
+                verifier.authenticate(&bearer).await,
+                Err(AuthError::Rejected)
+            );
+        }
+        for bearer in [
+            format!("{}.a.b", "-".repeat(33000)),
+            format!("static.{}.x", "x".repeat(33000)),
+        ] {
+            assert_eq!(verifier.authenticate(&bearer).await, Ok(None));
+        }
+        assert_eq!(source.calls(), 0);
     }
 
     #[tokio::test]
