@@ -138,11 +138,15 @@ fn jwt(roles: &[&str]) -> String {
         "sub":"user-123", "iss":"https://issuer.test/realms/test", "exp":now + 300,
         "aud":"srh", "typ":"Bearer", "resource_access":{"srh":{"roles":roles}}
     });
+    sign(&claims)
+}
+
+fn sign(claims: &Value) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("test-key".to_owned());
     encode(
         &header,
-        &claims,
+        claims,
         &EncodingKey::from_rsa_pem(PRIVATE_KEY).unwrap(),
     )
     .unwrap()
@@ -163,6 +167,34 @@ async fn command(app: &axum::Router, token: &str, command: Value) -> (StatusCode
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn captured_keycloak_access_is_read_only_and_id_is_unauthorized() {
+    let app = app(None);
+    let resign = |payload: &str| {
+        let mut claims: Value = serde_json::from_str(payload).unwrap();
+        let now = jsonwebtoken::get_current_timestamp();
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + 300);
+        sign(&claims)
+    };
+    let access = resign(include_str!("fixtures/keycloak/access_token.json"));
+    let id = resign(include_str!("fixtures/keycloak/id_token.json"));
+    assert_eq!(
+        command(&app, &access, json!(["GET", "key"])).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        command(&app, &access, json!(["SET", "key", "value"]))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        command(&app, &id, json!(["GET", "key"])).await.0,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]

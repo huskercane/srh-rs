@@ -1,0 +1,19 @@
+{
+  "acr": "1",
+  "at_hash": "fixture-hash",
+  "aud": "srh",
+  "azp": "srh",
+  "email": "reader@example.test",
+  "email_verified": true,
+  "exp": 1700000300,
+  "family_name": "Reader",
+  "given_name": "Test",
+  "iat": 1700000000,
+  "iss": "https://issuer.test/realms/test",
+  "jti": "fixture-id_token",
+  "name": "Test Reader",
+  "preferred_username": "reader",
+  "sid": "fixture-session",
+  "sub": "fixture-subject",
+  "typ": "ID"
+}

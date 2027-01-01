@@ -55,6 +55,13 @@ fn jwt_benchmark() {
             .collect::<Vec<_>>()
     );
     heavy["metadata"] = json!({"description":"x".repeat(2048)});
+    let mut captured: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/keycloak/access_token.json"
+    ))
+    .unwrap();
+    let now = jsonwebtoken::get_current_timestamp();
+    captured["iat"] = json!(now);
+    captured["exp"] = json!(now + 300);
     let mut wrong = minimal.clone();
     wrong["aud"] = json!("elsewhere");
     for (name, payload) in [
@@ -63,6 +70,7 @@ fn jwt_benchmark() {
         ("wrong", wrong),
         ("cached", minimal),
         ("okta", okta_claims()),
+        ("keycloak-captured", captured),
     ] {
         let mut verifier = if name == "okta" {
             configured_auth(okta_config(), JwtAlgorithm::Rs256)

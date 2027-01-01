@@ -1,0 +1,25 @@
+{
+  "acr": "1",
+  "azp": "srh",
+  "email": "reader@example.test",
+  "email_verified": true,
+  "exp": 1700000300,
+  "family_name": "Reader",
+  "given_name": "Test",
+  "iat": 1700000000,
+  "iss": "https://issuer.test/realms/test",
+  "jti": "fixture-access_token",
+  "name": "Test Reader",
+  "preferred_username": "reader",
+  "resource_access": {
+    "srh": {
+      "roles": [
+        "redis:read"
+      ]
+    }
+  },
+  "scope": "openid email profile",
+  "sid": "fixture-session",
+  "sub": "fixture-subject",
+  "typ": "Bearer"
+}

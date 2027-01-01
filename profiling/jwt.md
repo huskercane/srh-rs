@@ -3,7 +3,7 @@
 Run `cargo test --release --lib jwt_benchmark -- --ignored --nocapture`.
 These local measurements used Rust 1.101 on macOS arm64. The baseline used
 46ca857 with the benchmark and allocation counter added before the profile split.
-All payloads are synthetic and signed with a test key. The heavy workload adds
+The original comparison uses synthetic payloads signed with a test key. The heavy workload adds
 64 groups and a 2 KiB description. Each time is the median of 31 batches of
 100 operations after 20 warmups. Allocation counters sample one additional call.
 
@@ -44,11 +44,37 @@ minimal case because introspection happens outside the profile.
 | Cached | 813 | 1230012 | 9 | 199 | 2061 |
 | Okta | 882 | 1133786 | 10 | 223 | 859 |
 
-## Tenant verification still needed
+## Captured Keycloak access token
 
-Use a test Keycloak realm and an Okta custom authorization server. Configure a
-dedicated read or write role and an administrator-controlled pool claim. Request
-an access token and an ID token for the same application using an OIDC login.
+A separate run used the [sanitized Keycloak 26.5.7 fixture](../tests/fixtures/keycloak/README.md).
+The HTTP test re-signs both payloads and checks that only the access token
+can read from Redis. The benchmark uses the access token.
+
+| Case | Median ns | Ops/s | Allocations | Bytes allocated | Peak live bytes |
+|---|---:|---:|---:|---:|---:|
+| Full validation | 69117 | 14468 | 131 | 18474 | 8742 |
+| Profile and identity conversion | 1286 | 777604 | 11 | 230 | 3573 |
+
+## Okta tenant verification still needed
+
+1. Activate an [Okta Integrator Free Plan](https://developer.okta.com/signup/)
+   sandbox. Use the [default custom authorization server](https://developer.okta.com/docs/concepts/auth-servers/)
+   under Security → API. Record its issuer ending in `/oauth2/default` and
+   its API audience. Leave the audience distinct from the application's client ID.
+2. Register a dedicated OIDC application with authorization code and PKCE,
+   a loopback callback matching the test client, and one assigned test user.
+   On the custom server, add an access policy for that application and a rule
+   allowing that user to use the authorization code grant with `openid`.
+3. In this disposable sandbox, create a group named `redis:read` for the test user.
+   Under the server's Claims tab, create an [access-token groups claim](https://developer.okta.com/docs/guides/customize-tokens-groups-claim/main/)
+   named `srh_roles` with the filter `^redis:read$` and include it for any scope.
+   Keep membership under test administrator control.
+4. Use the test client to [sign in with PKCE](https://developer.okta.com/docs/guides/implement-grant-type/authcodepkce/main/)
+   and request `openid` to receive an access token and ID token together.
+   Verify that the access token has the API audience, the application's
+   `cid`, an array of scopes in `scp`, and `srh_roles: ["redis:read"]`.
+   Record any mismatch before changing the test or the profile.
+
 Check the issuer, audience, client and role mapping locally. Record the encoded
 header and total lengths against the 4 KiB and 32 KiB limits.
 
