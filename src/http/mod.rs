@@ -294,8 +294,12 @@ mod tests {
         });
         let app = router(state);
 
-        let first = tokio::spawn(app.clone().oneshot(api_request("/", r#"["PING"]"#)));
-        provider.entered.notified().await;
+        let mut first = tokio::spawn(app.clone().oneshot(api_request("/", r#"["PING"]"#)));
+        // A middleware regression can finish the request before provider acquisition.
+        tokio::select! {
+            () = provider.entered.notified() => {}
+            result = &mut first => panic!("request finished before reaching provider: {result:?}"),
+        }
 
         for (path, body) in [
             ("/pipeline", r#"[["PING"]]"#),
